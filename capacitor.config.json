@@ -1,0 +1,6 @@
+{
+  "appId": "uz.lingoai.app",
+  "appName": "LingoAI",
+  "webDir": "www",
+  "bundledWebRuntime": false
+}
