@@ -2375,6 +2375,20 @@
     }
 
     let _activeAudio = null;
+    let _audioCtx = null;
+    let _activeSource = null;
+
+    function getSharedAudioCtx() {
+      if (!_audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) _audioCtx = new AC();
+      }
+      if (_audioCtx && _audioCtx.state === 'suspended') {
+        _audioCtx.resume().catch(() => {});
+      }
+      return _audioCtx;
+    }
+
     function getSharedAudio() {
       if (!_activeAudio) {
         _activeAudio = document.createElement('audio');
@@ -2390,20 +2404,68 @@
       if (!clean) return;
       const errs = [];
 
-      const audio = getSharedAudio();
-      try { audio.pause(); } catch (e) {}
+      // Stop any active playback
+      try { if (_activeSource) { _activeSource.stop(); _activeSource = null; } } catch (e) {}
+      try { if (_activeAudio) { _activeAudio.pause(); } } catch (e) {}
 
-      // 1) Try native Capacitor TextToSpeech? No — try Vercel HD TTS first via direct GET stream (keeps Android gesture active)
+      // Unlock AudioContext synchronously during user tap
+      const ctx = getSharedAudioCtx();
+
+      // 1) Vercel HD TTS (Gemini Neural TTS -> WAV, or Google TTS -> MP3)
       const vercelBase = typeof resolveVercelBase === 'function' ? resolveVercelBase(state.geminiApiKey) : null;
       if (vercelBase !== null && navigator.onLine !== false) {
         try {
           if (!silent) showToast('🔊 ...');
-          const streamUrl = `${vercelBase}/api/tts?lang=${encodeURIComponent(targetBcp)}&text=${encodeURIComponent(clean)}`;
-          audio.src = streamUrl;
-          await audio.play();
-          return;
+          const res = await fetch(`${vercelBase}/api/tts`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text: clean, lang: targetBcp })
+          });
+          if (!res.ok) {
+            errs.push('http-' + res.status);
+          } else {
+            const cType = (res.headers.get('content-type') || 'audio/wav').split(';')[0].trim();
+            if (!cType.startsWith('audio/')) {
+              errs.push('type:' + cType);
+            } else {
+              const arrBuf = await res.arrayBuffer();
+              if (!arrBuf || arrBuf.byteLength < 100) {
+                errs.push('empty');
+              } else {
+                // Prefer Web Audio API (bypasses Android WebView <audio> NotSupportedError)
+                if (ctx) {
+                  try {
+                    const copy = arrBuf.slice(0);
+                    const decoded = await ctx.decodeAudioData(copy);
+                    const src = ctx.createBufferSource();
+                    src.buffer = decoded;
+                    src.connect(ctx.destination);
+                    _activeSource = src;
+                    src.onended = () => { if (_activeSource === src) _activeSource = null; };
+                    src.start(0);
+                    return;
+                  } catch (we) {
+                    errs.push('wa:' + (we && we.name ? we.name : 'err'));
+                  }
+                }
+                // Fallback to <audio> with explicit MIME Blob
+                try {
+                  const blob = new Blob([arrBuf], { type: cType });
+                  const blobUrl = URL.createObjectURL(blob);
+                  const audio = getSharedAudio();
+                  audio.src = blobUrl;
+                  audio.onended = () => { URL.revokeObjectURL(blobUrl); };
+                  audio.onerror = () => { URL.revokeObjectURL(blobUrl); };
+                  await audio.play();
+                  return;
+                } catch (ae) {
+                  errs.push('el:' + (ae && ae.name ? ae.name : 'err'));
+                }
+              }
+            }
+          }
         } catch (e) {
-          errs.push('server:' + (e && e.name ? e.name : 'err'));
+          errs.push('net:' + (e && e.name ? e.name : 'err'));
         }
       }
 
@@ -2416,7 +2478,7 @@
           await capTts.speak({ text: clean, lang: targetBcp, rate: 0.95, pitch: 1.0, volume: 1.0 });
           return;
         } catch (e) {
-          errs.push('cap:' + (e && e.message ? String(e.message).slice(0, 24) : 'err'));
+          errs.push('cap:' + (e && e.message ? String(e.message).slice(0, 20) : 'err'));
         }
       } else {
         errs.push('no-cap');
