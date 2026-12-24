@@ -1,6 +1,6 @@
 {
-  "name": "LingoAI",
-  "short_name": "LingoAI",
+  "name": "GlottAI",
+  "short_name": "GlottAI",
   "description": "Ko'p tilli AI suhbat, grammatika va lug'at ilovasi",
   "start_url": "./index.html",
   "scope": "./",
