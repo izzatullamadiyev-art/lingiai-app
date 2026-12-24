@@ -2375,42 +2375,39 @@
     }
 
     let _activeAudio = null;
+    function getSharedAudio() {
+      if (!_activeAudio) {
+        _activeAudio = document.createElement('audio');
+        _activeAudio.setAttribute('playsinline', 'true');
+        _activeAudio.preload = 'auto';
+      }
+      return _activeAudio;
+    }
+
     async function speakText(text, bcp47, silent = false) {
       const targetBcp = bcp47 || getLang().bcp47 || 'en-US';
       const clean = String(text || '').replace(/[*_#`]/g, '').trim();
       if (!clean) return;
+      const errs = [];
 
-      try {
-        if (_activeAudio) {
-          _activeAudio.pause();
-          _activeAudio = null;
-        }
-      } catch (e) {}
+      const audio = getSharedAudio();
+      try { audio.pause(); } catch (e) {}
 
+      // 1) Try native Capacitor TextToSpeech? No — try Vercel HD TTS first via direct GET stream (keeps Android gesture active)
       const vercelBase = typeof resolveVercelBase === 'function' ? resolveVercelBase(state.geminiApiKey) : null;
       if (vercelBase !== null && navigator.onLine !== false) {
         try {
           if (!silent) showToast('🔊 ...');
-          const res = await fetch(`${vercelBase}/api/tts`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ text: clean, lang: targetBcp })
-          });
-          if (res.ok) {
-            const blob = await res.blob();
-            if (blob && blob.size > 100) {
-              const audioUrl = URL.createObjectURL(blob);
-              const audio = new Audio(audioUrl);
-              _activeAudio = audio;
-              audio.onended = () => { URL.revokeObjectURL(audioUrl); if (_activeAudio === audio) _activeAudio = null; };
-              audio.onerror = () => { URL.revokeObjectURL(audioUrl); };
-              await audio.play();
-              return;
-            }
-          }
-        } catch (e) {}
+          const streamUrl = `${vercelBase}/api/tts?lang=${encodeURIComponent(targetBcp)}&text=${encodeURIComponent(clean)}`;
+          audio.src = streamUrl;
+          await audio.play();
+          return;
+        } catch (e) {
+          errs.push('server:' + (e && e.name ? e.name : 'err'));
+        }
       }
 
+      // 2) Native Android Capacitor TextToSpeech plugin
       const capTts = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.TextToSpeech;
       if (capTts) {
         try {
@@ -2418,9 +2415,14 @@
           await capTts.stop().catch(() => {});
           await capTts.speak({ text: clean, lang: targetBcp, rate: 0.95, pitch: 1.0, volume: 1.0 });
           return;
-        } catch (e) {}
+        } catch (e) {
+          errs.push('cap:' + (e && e.message ? String(e.message).slice(0, 24) : 'err'));
+        }
+      } else {
+        errs.push('no-cap');
       }
 
+      // 3) Browser speechSynthesis fallback
       if ('speechSynthesis' in window && window.speechSynthesis) {
         try {
           window.speechSynthesis.cancel();
@@ -2434,10 +2436,14 @@
           window.speechSynthesis.speak(utter);
           if (!silent) showToast('🔊 ...');
           return;
-        } catch (e) {}
+        } catch (e) {
+          errs.push('web:' + (e && e.name ? e.name : 'err'));
+        }
+      } else {
+        errs.push('no-web');
       }
 
-      if (!silent) showToast('Audio not supported on this device');
+      if (!silent) showToast('Ovoz xatosi (' + errs.join(', ') + ')');
     }
 
     function updateHeaderAndStats() {

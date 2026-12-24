@@ -17,7 +17,7 @@ function pcmToWav(pcmBuffer, sampleRate = 24000, numChannels = 1, bitsPerSample 
   header.write('WAVE', 8);
   header.write('fmt ', 12);
   header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(1, 20);
   header.writeUInt16LE(numChannels, 22);
   header.writeUInt32LE(sampleRate, 24);
   header.writeUInt32LE(byteRate, 28);
@@ -53,49 +53,57 @@ function splitChunks(text, maxLen = 180) {
   return chunks.slice(0, 6);
 }
 
-async function synthesizeGeminiTts(text, bcp47, apiKey, voiceName = 'Kore') {
-  const models = ['gemini-3.1-flash-tts-preview', 'gemini-2.5-flash-preview-tts'];
-  const prompt = `Read the following text aloud naturally, clearly, and warmly as a native language tutor (language code: ${bcp47}). Say only the exact text:\n${text}`;
+async function fetchWithTimeout(url, options, timeoutMs = 5500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-  for (const model of models) {
-    try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      const upstream = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 1.0,
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName }
-              }
+async function synthesizeGeminiTts(text, bcp47, apiKey, voiceName = 'Kore') {
+  // Use single fast model with strict timeout so Vercel Hobby 10s limit is never hit
+  const model = 'gemini-3.1-flash-tts-preview';
+  const prompt = `Read the following text aloud naturally and clearly (language: ${bcp47}). Say only the exact text:\n${text}`;
+  try {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const upstream = await fetchWithTimeout(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: {
+          temperature: 1.0,
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName }
             }
           }
-        })
-      });
+        }
+      })
+    }, 5500);
 
-      if (!upstream.ok) continue;
-      const data = await upstream.json();
-      const inline = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-      if (inline && inline.data) {
-        const raw = Buffer.from(inline.data, 'base64');
-        const mime = String(inline.mimeType || '').toLowerCase();
-        if (mime.includes('wav')) {
-          return { buffer: raw, contentType: 'audio/wav', engine: model };
-        }
-        if (mime.includes('mp3') || mime.includes('mpeg')) {
-          return { buffer: raw, contentType: 'audio/mpeg', engine: model };
-        }
-        const rateMatch = mime.match(/rate=(\d+)/);
-        const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
-        return { buffer: pcmToWav(raw, sampleRate, 1, 16), contentType: 'audio/wav', engine: model };
+    if (!upstream.ok) return null;
+    const data = await upstream.json();
+    const inline = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+    if (inline && inline.data) {
+      const raw = Buffer.from(inline.data, 'base64');
+      const mime = String(inline.mimeType || '').toLowerCase();
+      if (mime.includes('wav')) {
+        return { buffer: raw, contentType: 'audio/wav', engine: model };
       }
-    } catch (e) {
-      // Try next model
+      if (mime.includes('mp3') || mime.includes('mpeg')) {
+        return { buffer: raw, contentType: 'audio/mpeg', engine: model };
+      }
+      const rateMatch = mime.match(/rate=(\d+)/);
+      const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+      return { buffer: pcmToWav(raw, sampleRate, 1, 16), contentType: 'audio/wav', engine: model };
     }
+  } catch (e) {
+    return null;
   }
   return null;
 }
@@ -106,12 +114,12 @@ async function synthesizeGoogleFallback(text, bcp47) {
   const buffers = [];
   for (const chunk of chunks) {
     const ttsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(tl)}&q=${encodeURIComponent(chunk)}`;
-    const upstream = await fetch(ttsUrl, {
+    const upstream = await fetchWithTimeout(ttsUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
         'Referer': 'https://translate.google.com/'
       }
-    });
+    }, 4500);
     if (!upstream.ok) {
       throw new Error(`TTS upstream ${upstream.status}`);
     }
@@ -134,6 +142,7 @@ module.exports = async function handler(req, res) {
     const text = req.method === 'POST' ? (req.body?.text || '') : (req.query?.text || '');
     const lang = req.method === 'POST' ? (req.body?.lang || 'en-US') : (req.query?.lang || 'en-US');
     const voice = req.method === 'POST' ? (req.body?.voice || 'Kore') : (req.query?.voice || 'Kore');
+    const fast = (req.method === 'POST' ? req.body?.fast : req.query?.fast) === '1';
     const clean = String(text).replace(/[*_#`]/g, '').trim();
 
     if (!clean) {
@@ -143,7 +152,7 @@ module.exports = async function handler(req, res) {
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
     let result = null;
 
-    if (apiKey) {
+    if (apiKey && !fast) {
       result = await synthesizeGeminiTts(clean, lang, apiKey, voice);
     }
     if (!result) {
