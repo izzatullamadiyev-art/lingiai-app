@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">LingoAI</string>
-    <string name="title_activity_main">LingoAI</string>
+    <string name="app_name">GlottAI</string>
+    <string name="title_activity_main">GlottAI</string>
     <string name="package_name">uz.lingoai.app</string>
     <string name="custom_url_scheme">uz.lingoai.app</string>
 </resources>
